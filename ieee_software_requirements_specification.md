@@ -1,78 +1,119 @@
 # Software Requirements Specification (SRS)
 ## Project: High-Concurrency Real-Time Risk Control Engine (Radar Architecture Optimization)
 
+### Document Control
+| Version | Date | Author(s) | Description |
+| :--- | :--- | :--- | :--- |
+| 1.0 | 2026-11-17 | [Team Members] | Initial baseline specification based on `wfh45678/radar`. |
+| 2.0 | 2026-12-01 | [Team Members] | Added gRPC ingress, Caffeine L1 fast-path, 50ms Circuit Breaker, Kafka async audit, atomic collision control, and 1k–1M scalability tiers. |
+
+---
+
 ### 1. Introduction
 #### 1.1 Purpose
-This document specifies the functional and non-functional requirements for the optimized **Radar Real-Time Risk Control Engine**, tailored specifically for high-concurrency online bank transfer scenarios. The objective is to eliminate synchronous bottlenecks, minimize network I/O latency, prevent in-memory data collisions, and avoid cascading failures between the Core Banking Transfer System and the risk engine.
+This document specifies the complete functional, non-functional, and interface requirements for the refactored **Radar Real-Time Risk Control Engine**, tailored for high-concurrency online core banking fund transfers. It serves as the authoritative architectural contract for design validation and final defense.
 
 #### 1.2 Scope
 The system comprises two primary modules:
 - **`radar-admin`**: Web-based management portal for configuring dynamic Groovy rules, managing static blacklists/whitelists, and querying historical audit logs.
-- **`radar-engine`**: High-throughput, horizontally scalable execution units (Processing Units) responsible for ingesting transfer requests, evaluating local and dynamic rules, extracting real-time features, and dispatching audit logs asynchronously.
+- **`radar-engine`**: Horizontally scalable, stateless execution units (Processing Units) responsible for ingesting transfer requests, evaluating local and dynamic rules, extracting real-time features, and dispatching audit logs asynchronously.
 
 #### 1.3 Baseline System Overview & Refactoring Drivers
-- **Open-Source Baseline Reference**: This project evolves from the open-source **Radar Real-Time Anti-Fraud Engine** (`wfh45678/radar`, GitHub: `https://github.com/wfh45678/radar`).
-- **Original Positioning & Applicability**: Radar is a lightweight, general-purpose real-time decision engine built on **Spring Boot**, **Redis**, **MongoDB/Elasticsearch**, and **Groovy** dynamic scripting. It decouples risk rules from business applications across broad scenarios such as payment risk control, account login security, marketing anti-cheating, and pre-loan screening.
-- **Architectural Bottlenecks in Bank Transfer Scenarios**: Applying Radar's baseline architecture directly to **high-concurrency real-time bank fund transfers** exposes critical architectural limitations:
-  1. *Ingress & Serialization Overhead*: Legacy HTTP/1.1 + JSON interfaces introduce unnecessary payload bloat and latency at entry.
-  2. *Synchronous Network Amplification*: Every request performs remote network queries to centralized Redis/data stores even for static blacklists and simple threshold rules.
-  3. *Concurrent Data Collision*: Under burst traffic (e.g., fraudsters rapidly draining a hot account), concurrent updates to sliding-window counters cause race conditions and lost updates.
-  4. *Cascading Failure Vulnerability*: Tight synchronous coupling without timeout boundaries allows risk engine slowdowns to block core banking transfers.
-  5. *Critical-Path Logging Contention*: Synchronous persistence of execution audit logs directly degrades real-time decision throughput.
+- **Open-Source Baseline Reference**: Evolves from the open-source **Radar Real-Time Anti-Fraud Engine** (`wfh45678/radar`, GitHub: `https://github.com/wfh45678/radar`).
+- **Original Positioning**: A lightweight, general-purpose anti-fraud engine built on **Spring Boot 2.2.5**, **MySQL**, **Redis**, **Elasticsearch 7.11.2**, and **Groovy 2.4.6** dynamic scripts.
+- **Architectural Bottlenecks in Bank Transfer Scenarios**:
+  1. *Ingress & Serialization Overhead*: Legacy HTTP/1.1 + JSON interfaces introduce head-of-line blocking and parsing latency.
+  2. *Synchronous Network Amplification*: Remote network round-trips to centralized Redis occur even for static blacklists.
+  3. *Concurrent Data Collision*: Burst transfers targeting a single hot account cause race conditions on sliding-window counters.
+  4. *Cascading Failure Vulnerability*: Synchronous coupling without timeout boundaries allows risk engine latency spikes to paralyze core banking transfers.
+  5. *Critical-Path Logging Contention*: Synchronous audit log writes contend with real-time decision threads.
+
+#### 1.4 Definitions, Acronyms, and Abbreviations
+| Term / Acronym | Definition |
+| :--- | :--- |
+| **TPS** | Transactions Per Second (throughput metric). |
+| **P99 Latency** | 99th percentile response time; 99% of requests complete faster than this threshold. |
+| **Fail-Open** | Graceful degradation policy that approves (`PASS`) transactions when the risk engine is unreachable or times out. |
+| **Step-Up 2FA** | Secondary identity verification (`CHALLENGE`) triggered via SMS OTP or biometric Face ID for high-value transfers during degradation. |
+| **Processing Unit** | Self-contained, horizontally scalable engine instance combining local in-memory state (`Caffeine`) and rule execution (`Space-Based Architecture`). |
 
 ---
 
-### 2. System Architecture & Data Flow
-Inspired by **Space-Based Architecture** principles (in-memory processing units + distributed data grid), the risk evaluation pipeline follows a decoupled fast-path/slow-path design:
-1. **Ingress & Context Encapsulation**: Core Banking invokes `radar-engine` via **gRPC**. `ContextBuilder` parses the Protobuf payload, validates mandatory fields, and initializes a standardized internal `Context` object.
-2. **Local Pre-Filtering (Fast Path)**: Each `radar-engine` node evaluates static hard rules and deterministic blacklists/whitelists cached in **local JVM memory (Caffeine)** before making any external network calls.
-3. **Real-Time Feature Extraction & Collision Control**: For transactions passing local pre-filtering, the feature service queries the distributed **Redis** memory grid using atomic operations to update sliding-window behavioral metrics without race conditions.
-4. **Dynamic Rule & Model Evaluation**: The decision engine executes **Groovy dynamic rules** (persisted in **MySQL**, hot-reloaded into memory) to calculate a cumulative Risk Score.
-5. **Immediate Response & Asynchronous Logging**: `radar-engine` immediately returns the decision (`PASS`, `CHALLENGE`, or `REJECT`) to Core Banking, while publishing full execution traces to **Kafka** for asynchronous ingestion into **Elasticsearch**.
+### 2. Overall Description & Operating Environments
+#### 2.1 System Architecture & Data Flow
+Inspired by **Space-Based Architecture**, the evaluation pipeline separates fast-path and slow-path execution:
+1. **Ingress & Resilience**: Core Banking invokes `radar-engine` via **gRPC** wrapped in a **50ms Circuit Breaker**. `ContextBuilder` parses the Protobuf payload into an internal `Context` object.
+2. **L1 Local Pre-Filtering (Fast Path)**: Evaluates static hard rules and deterministic blacklists/whitelists in **local JVM memory (Caffeine)** (`< 1ms`), short-circuiting ~80% of traffic without remote I/O.
+3. **L2 Atomic Feature Extraction & Scoring (Slow Path)**: Queries the distributed **Redis Data Grid** using atomic **Lua scripts** for sliding-window counters, then evaluates hot-reloaded **Groovy** rules to compute a cumulative risk score.
+4. **Immediate Response & Async Audit**: Returns `PASS`, `CHALLENGE`, or `REJECT` immediately while publishing execution traces to **Kafka** for asynchronous batch indexing into **Elasticsearch**.
+
+#### 2.2 Operating Environments & Deployment Constraints
+* *(Addressing multi-environment operational requirements)*
+- **Runtime Environment**: OpenJDK 17+ (with ZGC/G1GC tuned for sub-10ms garbage collection pauses) running inside containerized **Kubernetes (K8s)** pods with Horizontal Pod Autoscaling (HPA).
+- **Network Environment**: Internal private banking VPC with dedicated low-latency HTTP/2 service mesh (`< 1ms` intra-cluster RTT) and TLS 1.3 mutual authentication (mTLS).
+- **Storage Infrastructure**:
+  - **MySQL 8.0**: Primary-Replica cluster with semi-synchronous replication for ACID rule persistence.
+  - **Redis 7.x Cluster**: In-memory data grid deployed across availability zones for atomic sliding-window counters and Pub/Sub broadcasting.
+  - **Apache Kafka 3.x & Elasticsearch 8.x**: Multi-broker log streaming and distributed search cluster for regulatory audit retention (minimum 5-year compliance retention).
+
+#### 2.3 Assumptions and Dependencies
+- **Upstream Payload Accuracy**: Core Banking guarantees valid account identifiers, device fingerprints, and accurate transaction timestamps in incoming gRPC requests.
+- **Clock Synchronization**: All `radar-engine` nodes and Redis instances are synchronized via NTP (`< 5ms` drift) to ensure accurate sliding-window calculations.
 
 ---
 
-### 3. Functional Requirements
+### 3. External Interface Requirements
+#### 3.1 Core Banking Ingress Interface (gRPC / Protobuf)
+- **Protocol**: gRPC over HTTP/2 (`RiskEvaluationService.EvaluateTransfer`).
+- **Input Schema (`TransferRequest`)**: `event_id` (string), `source_account` (string), `target_account` (string), `amount` (int64, in minor currency units), `currency` (string), `timestamp_ms` (int64), `client_ip` (string), `device_id` (string).
+- **Output Schema (`RiskDecisionResponse`)**: `event_id` (string), `verdict` (enum: `PASS`, `CHALLENGE`, `REJECT`), `risk_score` (int32), `triggered_rule_ids` (repeated string), `latency_ms` (int32).
+
+#### 3.2 Administrative Management Interface (`radar-admin`)
+- **Protocol**: HTTPS RESTful JSON API secured via OAuth2 / RBAC for risk analysts to manage Groovy scripts, static lists, and query audit logs.
+
+---
+
+### 4. Functional Requirements
 
 #### FR-1: High-Speed RPC Ingress & Context Building
-- **FR-1.1**: The system shall expose a **gRPC** service endpoint using Protocol Buffers (Protobuf) to receive synchronous risk evaluation requests from the Core Banking Transfer System.
-- **FR-1.2**: `ContextBuilder` shall validate required transaction attributes (source account, target account, amount, timestamp, device ID, IP) and generate a unique `eventId` within a unified internal `Context` object.
+- **FR-1.1**: The system shall expose a **gRPC** endpoint using Protocol Buffers to receive synchronous risk evaluation requests from Core Banking.
+- **FR-1.2**: `ContextBuilder` shall validate mandatory transaction attributes and initialize a standardized internal `Context` object.
 
-#### FR-2: Local In-Memory Pre-Filtering & Data Synchronization
-- **FR-2.1**: Each `radar-engine` node shall maintain an in-process local cache (**Caffeine**) storing deterministic blacklists, trusted whitelists, and static threshold rules.
-- **FR-2.2**: Transactions matching local hard-reject rules or trusted whitelists shall short-circuit the pipeline immediately, bypassing remote Redis feature queries.
-- **FR-2.3**: Updates made in `radar-admin` to static lists or Groovy rules shall broadcast invalidation events across all horizontally scaled `radar-engine` nodes within **5 seconds** to maintain cross-node data synchronization.
+#### FR-2: Local In-Memory Pre-Filtering & Cross-Node Synchronization
+- **FR-2.1**: Each `radar-engine` processing unit shall maintain a local **Caffeine** cache storing deterministic blacklists, whitelists, and static hard limits.
+- **FR-2.2**: Transactions matching local hard-reject rules or whitelists shall short-circuit immediately (`< 1ms`), bypassing remote Redis queries.
+- **FR-2.3**: Rule or list updates in `radar-admin` shall broadcast invalidation events via **Pub/Sub** to synchronize all `radar-engine` local caches within **≤ 5 seconds**.
 
-#### FR-3: Atomic Sliding-Window Aggregation & Collision Resolution
-- **FR-3.1**: Concurrent updates to shared sliding-window counters (e.g., 10-minute transfer velocity for the same account) shall be serialized atomically in the distributed memory grid (**Redis**) to prevent concurrent data collisions and lost updates.
-- **FR-3.2**: The engine shall aggregate risk scores across all triggered Groovy rules and map the total score to configurable thresholds (`PASS`, `CHALLENGE`, `REJECT`).
+#### FR-3: Atomic Sliding-Window Aggregation & Dynamic Scoring
+- **FR-3.1**: Concurrent updates to shared sliding-window counters (e.g., 10-minute transfer velocity) shall execute atomically via **Redis Lua scripts** in strict FIFO order to prevent concurrent data collisions.
+- **FR-3.2**: The engine shall evaluate active **Groovy** rules (hot-reloaded from MySQL) and map cumulative scores to `PASS`, `CHALLENGE`, or `REJECT`.
 
 #### FR-4: Circuit Breaking & Tiered Graceful Degradation
-- **FR-4.1**: The Core Banking client boundary shall enforce a strict **50ms timeout** and an automated **Circuit Breaker** when invoking `radar-engine`.
-- **FR-4.2**: Upon timeout or circuit-open state, the system shall execute tiered fallback logic based on transaction amount:
-  * **Low-Value Transfers** (below configurable threshold): Default to **Fail-Open (`PASS`)** to preserve user experience and payment availability.
-  * **High-Value Transfers** (at or above threshold): Downgrade to **Secondary Verification (`CHALLENGE`)** via SMS OTP or biometric facial recognition.
+- **FR-4.1**: The Core Banking client boundary shall enforce a **50ms timeout** and an automated **Circuit Breaker** when calling `radar-engine`.
+- **FR-4.2**: Upon timeout or circuit-open state, the system shall apply tiered degradation:
+  * **Low-Value Transfers** (`< configurable threshold`): **Fail-Open (`PASS`)** to preserve payment continuity.
+  * **High-Value Transfers** (`≥ configurable threshold`): Downgrade to **Step-Up 2FA (`CHALLENGE`)** via SMS OTP or Face ID.
 
-#### FR-5: Asynchronous Audit Logging & Search
-- **FR-5.1**: Upon decision completion, `radar-engine` shall publish complete audit payloads (input context, triggered rules, individual rule scores, final decision) to a **Kafka** topic without blocking the gRPC response thread.
-- **FR-5.2**: Background Kafka consumers shall consume audit events and index them into **Elasticsearch** to support sub-second regulatory compliance queries.
+#### FR-5: Asynchronous Audit Logging & Compliance Search
+- **FR-5.1**: `radar-engine` shall publish complete execution traces to **Kafka** asynchronously without blocking the gRPC response thread.
+- **FR-5.2**: Background consumers shall batch-index audit records into **Elasticsearch** for regulatory queries and dispute resolution.
 
 ---
 
-### 4. Non-Functional Requirements (NFRs) & Scalability Tiers
+### 5. Non-Functional Requirements (NFRs) & Scalability Tiers
 
-#### 4.1 Core Quality Attribute Targets
+#### 5.1 Core Quality Attribute Targets
 | NFR ID | Category | Requirement Specification |
 | :--- | :--- | :--- |
-| **NFR-1** | **Latency** | P99 end-to-end risk evaluation latency shall remain **under 30ms** under normal load; hard timeout enforced at **50ms**. |
-| **NFR-2** | **Throughput** | Support **≥ 10,000 TPS** sustained peak concurrency during payroll cycles or promotional events. |
-| **NFR-3** | **Availability** | Core transfer path availability of **99.999%** guaranteed via Circuit Breaker isolation and Fail-Open/Challenge degradation. |
-| **NFR-4** | **Consistency & Sync** | Eventual consistency of **≤ 5 seconds** for cross-node rule/list synchronization; strict atomic serialization for sliding-window counters. |
-| **NFR-5** | **Data Durability** | Zero loss of regulatory audit logs guaranteed via Kafka disk persistence and consumer offset commits prior to Elasticsearch indexing. |
+| **NFR-1** | **Latency** | P99 end-to-end risk evaluation latency **< 30ms** under normal load; hard timeout enforced at **50ms**. |
+| **NFR-2** | **Throughput** | Sustain **≥ 10,000 TPS** peak concurrency during payroll cycles or promotional events. |
+| **NFR-3** | **Availability** | Core transfer path availability of **99.999%** guaranteed via Circuit Breaker isolation and tiered degradation. |
+| **NFR-4** | **Consistency** | Cross-node cache sync within **≤ 5 seconds**; strict atomic serialization for sliding-window counters. |
+| **NFR-5** | **Durability** | Zero loss of regulatory audit logs via Kafka disk persistence and committed consumer offsets. |
 
-#### 4.2 Load Scaling Progression Matrix (1k → 10k → 1M Users)
+#### 5.2 Load Scaling Simulation Matrix (`1k` → `10k` → `1M` Users)
 | Load Tier | Simulated Load | Primary Bottleneck in Baseline | Optimized System Behavior & Mitigation | Linked SRS / ADR |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1: Normal** | **1,000 Users** (~500 TPS) | Minimal; baseline handles traffic with occasional GC pauses. | Full pipeline runs smoothly (`P99 < 15ms`); 80% static rules filtered locally in Caffeine. | `FR-1`, `FR-2`, `ADR-001`, `ADR-002` |
-| **Tier 2: Peak** | **10,000 Users** (~10,000 TPS) | HTTP/JSON overhead, Redis connection saturation, synchronous ES logging blocks threads. | **gRPC** multiplexing absorbs connections; **Caffeine** shields Redis from static queries; **Kafka** buffers audit spikes. | `NFR-1`, `NFR-2`, `ADR-001`, `ADR-004` |
-| **Tier 3: Extreme Burst** | **1,000,000 Users** (50,000+ TPS / Hot-Account Attack) | Severe **data collision** on hot account counters; Redis CPU saturation; cascading timeouts. | **Redis Lua atomic scripts** prevent counter collisions; **50ms Circuit Breaker** sheds excess load via Fail-Open / Step-Up Auth. | `FR-3.1`, `FR-4.2`, `NFR-3`, `ADR-003`, `ADR-006` |
+| **Tier 1: Normal** | **1,000 Users** (~500 TPS) | Occasional GC pauses; baseline handles load adequately. | Full pipeline runs smoothly (`P99 < 15ms`); 80% static rules filtered locally in Caffeine. | `FR-1`, `FR-2`, `ADR-001`, `ADR-002` |
+| **Tier 2: Peak** | **10,000 Users** (~10,000 TPS) | HTTP/JSON overhead, Redis connection saturation, synchronous ES logging blocks threads. | **gRPC** multiplexing absorbs connections; **Caffeine** shields Redis; **Kafka** buffers audit spikes. | `NFR-1`, `NFR-2`, `ADR-001`, `ADR-004` |
+| **Tier 3: Extreme Burst** | **1,000,000 Users** (50,000+ TPS / Fraud Attack) | Severe **data collision** on hot account counters; Redis CPU saturation; cascading timeouts. | **Redis Lua atomic scripts** prevent counter collisions; **50ms Circuit Breaker** sheds excess load—**0% Core Banking downtime**. | `FR-3.1`, `FR-4.2`, `NFR-3`, `ADR-003`, `ADR-006` |
